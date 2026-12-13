@@ -1,0 +1,13 @@
+name: TODO
+
+on:
+  push:
+    branches:
+      - main
+
+jobs:
+  TODO:
+    runs-on: "ubuntu-latest"
+    steps:
+      - uses: "actions/checkout@master"
+      - uses: "alstr/todo-to-issue-action@master"
