@@ -108,6 +108,7 @@ class WeightGurusSensor(WeightGurusEntity, SensorEntity):
     ) -> None:
         """Initialize sensor."""
         super().__init__(coordinator)
+        self.entity_description = description
         self._description = description
 
     @property

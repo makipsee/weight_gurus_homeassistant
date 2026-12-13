@@ -41,6 +41,9 @@ async def test_setup_and_sensors(hass, aioclient_mock):
     assert w.state == "158.0"
     assert w.attributes["unit_of_measurement"] == "lbs"
     assert w.attributes["height"] == "66.5"
+    # Long-term statistics (and the history import) require a state class.
+    assert w.attributes["state_class"] == "measurement"
+    assert by_name["Weight Gurus Jane Doe BMI"].attributes["state_class"] == "measurement"
     assert by_name["Weight Gurus Jane Doe Body Fat"].state == "22.0"
     assert "Weight Gurus Jane Doe Muscle Mass" not in by_name  # no data -> no entity
     assert await hass.config_entries.async_unload(entry.entry_id)

@@ -1,6 +1,6 @@
 # weight_gurus_homeassistant
 
-> **Maintained update.** This is a revival of [jcgoette/weight_gurus_homeassistant](https://github.com/jcgoette/weight_gurus_homeassistant) (archived March 2026), updated for current Home Assistant releases (2.2.1).
+> **Maintained update.** This is a revival of [jcgoette/weight_gurus_homeassistant](https://github.com/jcgoette/weight_gurus_homeassistant) (archived March 2026), updated for current Home Assistant releases (2.2.2).
 
 ### Changes since 2.0.3
 
@@ -13,6 +13,7 @@
 - Prevents adding the same account twice.
 - New `weight_gurus.import_history` action: backfills past readings into long-term statistics (optional `start_date`). Statistics graphs only; the History panel can't be backfilled.
 - API requests are serialized, and a rejected access token is retried once and no longer triggers a false "wrong password" prompt.
+- Fixed sensors not reporting a state class (needed for long-term statistics; 2.1.0 and 2.2.x before 2.2.2 missed it, which caused "no longer has a state class" repairs).
 - Requires Home Assistant 2025.11 or newer.
 
 
