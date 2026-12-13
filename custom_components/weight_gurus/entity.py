@@ -1,24 +1,21 @@
 """weight_gurus entity."""
+
 from __future__ import annotations
 
 from homeassistant.const import CONF_EMAIL
-from homeassistant.helpers.entity import DeviceInfo
+from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
-from .const import ATTR_MEASUREMENT, DOMAIN, NAME, VERSION
+from .const import DOMAIN, NAME, VERSION
 from .coordinator import WeightGurusDataUpdateCoordinator
 
 
-class WeightGurusEntity(CoordinatorEntity):
-    """WeightGurusEntity class"""
-
-    coordinator: WeightGurusDataUpdateCoordinator
+class WeightGurusEntity(CoordinatorEntity[WeightGurusDataUpdateCoordinator]):
+    """WeightGurusEntity class."""
 
     @property
-    def device_id(self) -> str | None:
-        """Return the device id."""
-        if not self.coordinator.config_entry:
-            return None
+    def device_id(self) -> str:
+        """Return the config entry id (used for unique ids)."""
         return self.coordinator.config_entry.entry_id
 
     @property
@@ -30,8 +27,3 @@ class WeightGurusEntity(CoordinatorEntity):
             model=VERSION,
             manufacturer=NAME,
         )
-
-    @property
-    def state_class(self) -> str:
-        """Return the state class."""
-        return ATTR_MEASUREMENT

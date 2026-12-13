@@ -1,22 +1,51 @@
 """weight_gurus API."""
+
+from __future__ import annotations
+
 import asyncio
-import socket
+from typing import Any
 
 import aiohttp
-import async_timeout
 from homeassistant.const import CONF_EMAIL, CONF_PASSWORD
 
-from .const import ATTR_ENTRY_TIMESTAMP, ATTR_KEYS, LOGGER
+from .const import (
+    LOGGER,
+    API_LOGIN_URL,
+    API_OPERATIONS_URL,
+    ATTR_ENTRY_TIMESTAMP,
+    ATTR_KEYS,
+)
 
 TIMEOUT = 10
 
 
-class ApiClientException(Exception):
-    """Api Client Exception."""
+class ApiClientError(Exception):
+    """Base API client exception."""
+
+
+# Backwards-compatible alias for the name used by earlier versions.
+ApiClientException = ApiClientError
+
+
+class ApiClientAuthenticationError(ApiClientError):
+    """Credentials were rejected."""
+
+
+class ApiClientCommunicationError(ApiClientError):
+    """The API could not be reached or returned something unexpected."""
+
+
+class _TokenRejectedError(Exception):
+    """The operations endpoint refused the access token."""
+
+    def __init__(self, status: int) -> None:
+        super().__init__(status)
+        self.status = status
 
 
 class WeightGurusApiClient:
-    # TODO: refactor this class so functions live in appropriate method subnodes
+    """Client for the Weight Gurus API."""
+
     def __init__(
         self, email: str, password: str, session: aiohttp.ClientSession
     ) -> None:
@@ -24,89 +53,112 @@ class WeightGurusApiClient:
         self._email = email
         self._password = password
         self._session = session
-        self._account_login_dict: dict = {}
-        self._token_expires_at: str = ""
+        self._lock = asyncio.Lock()
 
-    async def async_get_data(self) -> dict:
-        """Get data from the API."""
-        url = "https://api.weightgurus.com/v3/operation/"
-        headers = await self.async_build_headers()
-        data = await self.api_wrapper("get", url, {}, headers)
-        return await self.get_last_entry_and_merge_dicts(data)
+    async def _async_fetch(self) -> tuple[dict[str, Any], dict[str, Any]]:
+        """Log in and fetch the raw operations payload.
 
-    async def async_build_headers(self) -> dict:
-        """Build headers for the API."""
-        account_access_token = await self.async_get_token_and_save_account_dict()
-        headers = {
-            "Authorization": f"Bearer {account_access_token}",
-            "Accept": "application/json, text/plain, */*",
-        }
-        return headers
+        Requests are serialized, because overlapping logins on one account can
+        invalidate each other's tokens. If a fresh token is rejected, log in
+        once more; a second rejection is reported as a communication problem
+        (not as bad credentials, which only a failed login indicates).
+        """
+        async with self._lock:
+            try:
+                for attempt in (1, 2):
+                    async with asyncio.timeout(TIMEOUT):
+                        account, token = await self._async_login()
+                        try:
+                            data = await self._async_get_operations(token)
+                        except _TokenRejectedError as err:
+                            if attempt == 2:
+                                raise ApiClientCommunicationError(
+                                    "Weight Gurus rejected a fresh access token "
+                                    f"(HTTP {err.status})"
+                                ) from err
+                            LOGGER.debug(
+                                "Access token rejected (HTTP %s), logging in again",
+                                err.status,
+                            )
+                            continue
+                    return account, data
+            except TimeoutError as err:
+                raise ApiClientCommunicationError(
+                    "Timeout talking to Weight Gurus"
+                ) from err
+            except aiohttp.ClientError as err:
+                raise ApiClientCommunicationError(
+                    f"Error talking to Weight Gurus: {err}"
+                ) from err
+        raise ApiClientCommunicationError("Unreachable")  # pragma: no cover
 
-    async def async_get_token_and_save_account_dict(self) -> str:
-        """Get account access token and save account dict."""
-        # TODO: check self._token_expires_at before requesting new token (but this might not be a good idea if goalType, goalWeight, and initialWeight change frequently)
-        account_credentials = {CONF_EMAIL: self._email, CONF_PASSWORD: self._password}
-        account_login_response = await self._session.post(
-            f"https://api.weightgurus.com/v3/account/login", data=account_credentials
-        )
-        account_login_json = await account_login_response.json()
-        self._token_expires_at = account_login_json["expiresAt"]
-        self._account_login_dict = account_login_json["account"]
-        account_access_token = account_login_json["accessToken"]
-        return account_access_token
+    async def async_get_data(self) -> dict[str, Any]:
+        """Log in, fetch operations and return the merged latest values."""
+        account, data = await self._async_fetch()
+        return self._merge_latest(account, data)
 
-    async def get_last_entry_and_merge_dicts(self, data: dict) -> dict:
-        """Get last entry and merge dicts."""
-        sorted_data = sorted(
-            data["operations"], key=lambda x: x[ATTR_ENTRY_TIMESTAMP], reverse=True
-        )
-
-        last_entry = {}
-        for key in ATTR_KEYS:
-            for entry in sorted_data:
-                if entry[key]:
-                    last_entry[key] = entry[key]
-                    last_entry[f"{key}_{ATTR_ENTRY_TIMESTAMP}"] = entry[
-                        ATTR_ENTRY_TIMESTAMP
-                    ]
-                    break
-                elif entry == sorted_data[-1] and not entry[key]:
-                    last_entry[key] = None
-                    last_entry[f"{key}_{ATTR_ENTRY_TIMESTAMP}"] = None
-                else:
-                    continue
-
-        merged_dicts = {**self._account_login_dict, **last_entry}
-        return merged_dicts
-
-    async def api_wrapper(
-        self, method: str, url: str, data: dict = {}, headers: dict = {}
-    ) -> dict:
-        """API wrapper."""
+    async def async_get_history(self) -> list[dict[str, Any]]:
+        """Return every raw measurement (operation) on the account."""
+        _, data = await self._async_fetch()
         try:
-            async with async_timeout.timeout(TIMEOUT):
-                if method == "get":
-                    response = await self._session.get(url, headers=headers)
-                    return await response.json()
+            return list(data["operations"])
+        except (KeyError, TypeError) as err:
+            raise ApiClientCommunicationError(
+                "Unexpected response from Weight Gurus"
+            ) from err
 
-                elif method == "put":
-                    await self._session.put(url, headers=headers, json=data)
+    async def _async_login(self) -> tuple[dict[str, Any], str]:
+        """Return (account dict, access token)."""
+        response = await self._session.post(
+            API_LOGIN_URL,
+            data={CONF_EMAIL: self._email, CONF_PASSWORD: self._password},
+        )
+        if response.status in (400, 401, 403):
+            raise ApiClientAuthenticationError("Invalid email or password")
+        response.raise_for_status()
+        body = await response.json(content_type=None)
+        try:
+            return body["account"], body["accessToken"]
+        except (KeyError, TypeError) as err:
+            raise ApiClientAuthenticationError(
+                "Login response did not contain an access token"
+            ) from err
 
-                elif method == "patch":
-                    await self._session.patch(url, headers=headers, json=data)
+    async def _async_get_operations(self, token: str) -> dict[str, Any]:
+        """Fetch the list of operations (measurements)."""
+        response = await self._session.get(
+            API_OPERATIONS_URL,
+            headers={
+                "Authorization": f"Bearer {token}",
+                "Accept": "application/json, text/plain, */*",
+            },
+        )
+        if response.status in (401, 403):
+            raise _TokenRejectedError(response.status)
+        response.raise_for_status()
+        return await response.json(content_type=None)
 
-                elif method == "post":
-                    await self._session.post(url, headers=headers, json=data)
-
-        except asyncio.TimeoutError as exception:
-            LOGGER.error(
-                "Timeout error fetching information from %s - %s", url, exception
+    @staticmethod
+    def _merge_latest(account: dict[str, Any], data: dict[str, Any]) -> dict[str, Any]:
+        """Merge account info with the most recent non-empty value of each key."""
+        try:
+            operations = sorted(
+                data["operations"],
+                key=lambda op: op.get(ATTR_ENTRY_TIMESTAMP) or "",
+                reverse=True,
             )
+        except (KeyError, TypeError) as err:
+            raise ApiClientCommunicationError(
+                "Unexpected response from Weight Gurus"
+            ) from err
 
-        except (KeyError, TypeError) as exception:
-            LOGGER.error("Error parsing information from %s - %s", url, exception)
-        except (aiohttp.ClientError, socket.gaierror) as exception:
-            LOGGER.error("Error fetching information from %s - %s", url, exception)
-        except Exception as exception:  # pylint: disable=broad-except
-            LOGGER.error("Something really wrong happened! - %s", exception)
+        latest: dict[str, Any] = {}
+        for key in ATTR_KEYS:
+            latest[key] = None
+            latest[f"{key}_{ATTR_ENTRY_TIMESTAMP}"] = None
+            for op in operations:
+                if op.get(key):
+                    latest[key] = op[key]
+                    latest[f"{key}_{ATTR_ENTRY_TIMESTAMP}"] = op.get(ATTR_ENTRY_TIMESTAMP)
+                    break
+        return {**account, **latest}

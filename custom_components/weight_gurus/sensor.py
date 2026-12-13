@@ -2,14 +2,17 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime
 
-from homeassistant.components.sensor import SensorEntity, SensorEntityDescription
-from homeassistant.config_entries import ConfigEntry
+from homeassistant.components.sensor import (
+    SensorEntity,
+    SensorEntityDescription,
+    SensorStateClass,
+)
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.typing import StateType
 from homeassistant.util.dt import as_local, parse_datetime
-from voluptuous.validators import Datetime
 
 from .const import (
     ATTR_ACTIVITY_LEVEL,
@@ -22,17 +25,17 @@ from .const import (
     ATTR_MUSCLE_MASS,
     ATTR_WATER,
     ATTR_WEIGHT,
-    DOMAIN,
     NAME,
 )
-from .coordinator import WeightGurusDataUpdateCoordinator
+from .coordinator import WeightGurusConfigEntry, WeightGurusDataUpdateCoordinator
 from .entity import WeightGurusEntity
 
 
-@dataclass
+@dataclass(frozen=True, kw_only=True)
 class WeightGurusEntityDescription(SensorEntityDescription):
     """WeightGurusEntityDescription."""
 
+    state_class: SensorStateClass | str | None = SensorStateClass.MEASUREMENT
     pretty_key: str = ""
 
 
@@ -81,11 +84,11 @@ SENSOR_TYPES: tuple[WeightGurusEntityDescription, ...] = (
 
 async def async_setup_entry(
     hass: HomeAssistant,
-    entry: ConfigEntry,
+    entry: WeightGurusConfigEntry,
     async_add_devices: AddEntitiesCallback,
 ) -> None:
     """Set up the sensor platform."""
-    coordinator = hass.data[DOMAIN][entry.entry_id]
+    coordinator = entry.runtime_data
 
     entities = []
     for description in SENSOR_TYPES:
@@ -110,24 +113,24 @@ class WeightGurusSensor(WeightGurusEntity, SensorEntity):
     @property
     def available(self) -> bool:
         """Return True if entity is available."""
-        return self.coordinator.data[self._description.key]
+        return super().available and bool(
+            self.coordinator.data.get(self._description.key)
+        )
 
     @property
-    def extra_state_attributes(self) -> dict[str, str | Datetime]:
+    def extra_state_attributes(self) -> dict[str, str | datetime]:
         """Return the extra state attributes."""
-        extra_state_attributes = {
-            ATTR_FIRST_NAME: str(self.coordinator.data.get(ATTR_FIRST_NAME)),
-            ATTR_LAST_NAME: str(self.coordinator.data.get(ATTR_LAST_NAME)),
-            ATTR_HEIGHT: str(self.coordinator.data.get(ATTR_HEIGHT) / 10),
-            ATTR_ACTIVITY_LEVEL: str(self.coordinator.data.get(ATTR_ACTIVITY_LEVEL)),
+        data = self.coordinator.data
+        height = data.get(ATTR_HEIGHT)
+        extra_state_attributes: dict[str, str | datetime] = {
+            ATTR_FIRST_NAME: str(data.get(ATTR_FIRST_NAME)),
+            ATTR_LAST_NAME: str(data.get(ATTR_LAST_NAME)),
+            ATTR_HEIGHT: str(height / 10) if height is not None else "None",
+            ATTR_ACTIVITY_LEVEL: str(data.get(ATTR_ACTIVITY_LEVEL)),
         }
-        if self.coordinator.data.get(f"{self._description.key}_{ATTR_ENTRY_TIMESTAMP}"):
-            timestamp_str = self.coordinator.data[
-                f"{self._description.key}_{ATTR_ENTRY_TIMESTAMP}"
-            ]
-            timestamp_dt = parse_datetime(timestamp_str)
-            timestamp_local = as_local(timestamp_dt)
-            extra_state_attributes[ATTR_ENTRY_TIMESTAMP] = timestamp_local
+        timestamp_str = data.get(f"{self._description.key}_{ATTR_ENTRY_TIMESTAMP}")
+        if timestamp_str and (timestamp_dt := parse_datetime(timestamp_str)):
+            extra_state_attributes[ATTR_ENTRY_TIMESTAMP] = as_local(timestamp_dt)
         return extra_state_attributes
 
     @property
@@ -157,14 +160,15 @@ class WeightGurusSensor(WeightGurusEntity, SensorEntity):
     @property
     def native_value(self) -> StateType:
         """Return the native value of the sensor."""
-        return self.coordinator.data[self._description.key] / 10
+        value = self.coordinator.data.get(self._description.key)
+        return value / 10 if value is not None else None
 
     @property
     def native_unit_of_measurement(self) -> str:
         """Return the native unit of measurement."""
         if self._description.native_unit_of_measurement:
             return self._description.native_unit_of_measurement
-        return self.coordinator.data["weightUnit"]
+        return self.coordinator.data.get("weightUnit")
 
     @property
     def unique_id(self) -> str:
