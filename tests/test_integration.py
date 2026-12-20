@@ -167,12 +167,19 @@ async def test_rejected_token_is_not_reauth(hass, aioclient_mock):
     )
 
 
-async def test_rejected_token_retries_login_once():
-    """First operations call rejected, second succeeds -> works normally."""
+async def test_rejected_token_retries_login(monkeypatch):
+    """Rejected tokens are retried with fresh logins until the attempts run out."""
     from custom_components.weight_gurus.api import (
         ApiClientCommunicationError, WeightGurusApiClient,
     )
     import pytest
+
+    slept = []
+
+    async def fake_sleep(seconds):
+        slept.append(seconds)
+
+    monkeypatch.setattr("custom_components.weight_gurus.api.asyncio.sleep", fake_sleep)
 
     class Resp:
         def __init__(self, status, body):
@@ -195,7 +202,59 @@ async def test_rejected_token_retries_login_once():
     ok = Session([401, 200])
     data = await WeightGurusApiClient("a", "b", ok).async_get_data()
     assert data["weight"] == 1580 and ok.logins == 2
+    assert slept == [2]
 
-    bad = Session([401, 403])
+    slept.clear()
+    late = Session([401, 401, 200])
+    data = await WeightGurusApiClient("a", "b", late).async_get_data()
+    assert data["weight"] == 1580 and late.logins == 3
+    assert slept == [2, 5]
+
+    slept.clear()
+    bad = Session([401, 401, 403])
     with pytest.raises(ApiClientCommunicationError, match="HTTP 403"):
         await WeightGurusApiClient("a", "b", bad).async_get_data()
+    assert bad.logins == 3 and slept == [2, 5]
+
+
+async def test_short_outage_keeps_last_data(hass, aioclient_mock):
+    """A few failed polls keep sensors available; a longer run marks them unavailable."""
+    from datetime import timedelta
+    from homeassistant.util import dt as dt_util
+    from pytest_homeassistant_custom_component.common import async_fire_time_changed
+    from custom_components.weight_gurus.const import (
+        DATA_COORDINATOR_UPDATE_INTERVAL, TOLERATED_UPDATE_FAILURES,
+    )
+
+    mock_ok(aioclient_mock)
+    entry = MockConfigEntry(domain=DOMAIN, data=CREDS)
+    entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    weight = "sensor.weight_gurus_jane_doe_weight"
+    assert hass.states.get(weight).state == "158.0"
+
+    import aiohttp
+    aioclient_mock.clear_requests()
+    aioclient_mock.post(API_LOGIN_URL, exc=aiohttp.ClientError)
+    now = dt_util.utcnow()
+    for i in range(1, TOLERATED_UPDATE_FAILURES + 1):
+        async_fire_time_changed(hass, now + DATA_COORDINATOR_UPDATE_INTERVAL * i + timedelta(seconds=1))
+        await hass.async_block_till_done()
+        assert hass.states.get(weight).state == "158.0"
+
+    async_fire_time_changed(
+        hass, now + DATA_COORDINATOR_UPDATE_INTERVAL * (TOLERATED_UPDATE_FAILURES + 1) + timedelta(seconds=1)
+    )
+    await hass.async_block_till_done()
+    assert hass.states.get(weight).state == "unavailable"
+
+    # Recovery resets the counter.
+    aioclient_mock.clear_requests()
+    mock_ok(aioclient_mock)
+    async_fire_time_changed(
+        hass, now + DATA_COORDINATOR_UPDATE_INTERVAL * (TOLERATED_UPDATE_FAILURES + 2) + timedelta(seconds=1)
+    )
+    await hass.async_block_till_done()
+    assert hass.states.get(weight).state == "158.0"
+    assert entry.runtime_data._consecutive_failures == 0
