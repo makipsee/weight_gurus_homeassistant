@@ -46,6 +46,11 @@ class _TokenRejectedError(Exception):
 class WeightGurusApiClient:
     """Client for the Weight Gurus API."""
 
+    # Seconds to wait before each retry after a freshly issued token is
+    # rejected. Weight Gurus sometimes refuses a brand-new token for a moment
+    # (it is accepted a few seconds later), so retrying immediately fails too.
+    RETRY_DELAYS: tuple[float, ...] = (2, 5)
+
     def __init__(
         self, email: str, password: str, session: aiohttp.ClientSession
     ) -> None:
@@ -59,29 +64,38 @@ class WeightGurusApiClient:
         """Log in and fetch the raw operations payload.
 
         Requests are serialized, because overlapping logins on one account can
-        invalidate each other's tokens. If a fresh token is rejected, log in
-        once more; a second rejection is reported as a communication problem
-        (not as bad credentials, which only a failed login indicates).
+        invalidate each other's tokens. If a fresh token is rejected, wait a
+        moment and log in again (see RETRY_DELAYS); when every attempt is
+        rejected, it is reported as a communication problem (not as bad
+        credentials, which only a failed login indicates).
         """
+        attempts = len(self.RETRY_DELAYS) + 1
         async with self._lock:
             try:
-                for attempt in (1, 2):
+                for attempt in range(1, attempts + 1):
                     async with asyncio.timeout(TIMEOUT):
                         account, token = await self._async_login()
                         try:
                             data = await self._async_get_operations(token)
                         except _TokenRejectedError as err:
-                            if attempt == 2:
+                            if attempt == attempts:
                                 raise ApiClientCommunicationError(
                                     "Weight Gurus rejected a fresh access token "
                                     f"(HTTP {err.status})"
                                 ) from err
+                            delay = self.RETRY_DELAYS[attempt - 1]
                             LOGGER.debug(
-                                "Access token rejected (HTTP %s), logging in again",
+                                "Access token rejected (HTTP %s), logging in "
+                                "again in %ss (attempt %s of %s)",
                                 err.status,
+                                delay,
+                                attempt + 1,
+                                attempts,
                             )
-                            continue
-                    return account, data
+                        else:
+                            return account, data
+                    # Wait outside the per-request timeout.
+                    await asyncio.sleep(delay)
             except TimeoutError as err:
                 raise ApiClientCommunicationError(
                     "Timeout talking to Weight Gurus"

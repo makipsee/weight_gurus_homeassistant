@@ -6,9 +6,11 @@ from datetime import timedelta
 from logging import Logger, getLogger
 
 DATA_COORDINATOR_UPDATE_INTERVAL: timedelta = timedelta(minutes=5)
+# Failed polls in a row that keep the last data before sensors go unavailable.
+TOLERATED_UPDATE_FAILURES: int = 3
 DOMAIN: str = "weight_gurus"
 NAME: str = "Weight Gurus"
-VERSION: str = "2.2.2"
+VERSION: str = "2.2.3"
 LOGGER: Logger = getLogger(__package__)
 
 # Platforms
